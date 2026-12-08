@@ -95,7 +95,7 @@ function reindex() {
   LIVE = DB.lancamentos.filter(l => !l.deleted);
   FIXOS = LIVE.filter(l => l.fixo);
 }
-const subInfo = n => SUBMAP.get(n) || { nome: n, cat: 'Sem categoria', tipo: 'Despesa' };
+const subInfo = n => SUBMAP.get(n) || { nome: n, cat: n === 'Pagamento de fatura' ? 'Fatura do cartão' : 'Sem categoria', tipo: 'Despesa' };
 const catOf = l => subInfo(l.sub).cat;
 const isCartao = forma => { const f = FORMAMAP.get(forma); return f ? !!f.cartao : false; };
 const isFaturaForma = forma => isCartao(forma);
@@ -126,6 +126,7 @@ function summary(m) {
     if (l.tipo === 'Receita') { s.rec += l.valor; s.recBySub[l.sub] = (s.recBySub[l.sub] || 0) + l.valor; continue; }
     s.desp += l.valor;
     if (isFaturaForma(l.forma)) s.fatura += l.valor;
+    if (l.pagFat) continue; // pagamento antecipado de fatura: não é gasto de categoria
     const c = catOf(l);
     s.byCat[c] = (s.byCat[c] || 0) + l.valor;
     s.bySub[l.sub] = (s.bySub[l.sub] || 0) + l.valor;
@@ -157,7 +158,7 @@ function weeksOf(m) {
 function spentByPurchase(m) {
   const by = {};
   for (const l of LIVE) {
-    if (l.tipo !== 'Despesa' || !l.data || l.data.slice(0, 7) !== m) continue;
+    if (l.tipo !== 'Despesa' || l.pagFat || !l.data || l.data.slice(0, 7) !== m) continue;
     (by[l.sub] ||= []).push(l);
   }
   return by;
@@ -181,13 +182,14 @@ const cartoes = () => DB.config.formas.filter(f => f.cartao);
 /** Fatura de `forma` que vence em `fm`: total e composição (compras, parcelas, fixos). */
 function faturaDe(forma, fm) {
   const f = FORMAMAP.get(forma) || {}, ls = entriesFor(fm).filter(l => l.tipo === 'Despesa' && l.forma === forma);
-  const g = { compras: [], novasParc: [], parcelas: [], fixos: [] };
-  for (const l of ls) (l.fixo || l.virtual ? g.fixos : (l.de || 0) > 1 ? ((l.parcela || 1) > 1 ? g.parcelas : g.novasParc) : g.compras).push(l);
+  const g = { compras: [], novasParc: [], parcelas: [], fixos: [], pagos: [] };
+  for (const l of ls) (l.pagFat ? g.pagos : l.fixo || l.virtual ? g.fixos : (l.de || 0) > 1 ? ((l.parcela || 1) > 1 ? g.parcelas : g.novasParc) : g.compras).push(l);
   const mc = addM(fm, -1), dim = daysInMonth(mc), dia = Math.min(+f.fechamento || dim, dim);
   const fecha = `${mc}-${String(dia).padStart(2, '0')}`, hoje = todayISO();
   const dias = Math.round((new Date(fecha + 'T12:00') - new Date(hoje + 'T12:00')) / 864e5);
-  const porCat = {}; for (const l of ls) porCat[catOf(l)] = (porCat[catOf(l)] || 0) + l.valor;
-  return { forma, fm, ls, g, total: sum(ls, l => l.valor), tot: k => sum(g[k], l => l.valor), fecha, dias, aberta: dias >= 0, porCat };
+  const porCat = {}; for (const l of ls) if (!l.pagFat) porCat[catOf(l)] = (porCat[catOf(l)] || 0) + l.valor;
+  const pago = -sum(g.pagos, l => l.valor);
+  return { forma, fm, ls, g, pago, bruto: sum(ls, l => l.valor) + pago, total: sum(ls, l => l.valor), tot: k => sum(g[k], l => l.valor), fecha, dias, aberta: dias >= 0, porCat };
 }
 const faturaAberta = forma => calcMesPgto(todayISO(), forma, 1);
 
@@ -696,7 +698,7 @@ VIEWS.inicio = () => {
 
   // ---- celular: só o essencial; detalhes nos ⓘ e nas telas próprias ----
   const wdHoje = weeklyData(cur), cHoje = contasDoMes(cur), aPagar = cHoje.filter(c => !c.pago);
-  const ultimos = LIVE.slice().sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || '')).slice(0, 5);
+  const ultimos = LIVE.filter(l => !(l.pagFat && l.valor < 0)).sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || '')).slice(0, 5);
   const heroTip = `Receitas ${money(s.rec)}<br>Despesas ${money(s.desp)}<br>${pct(usoDesp)} da receita comprometida<br>Fatura do cartão neste mês: ${money(s.fatura)}${s.aportes ? `<br>Aportes ${money(s.aportes)}` : ''}`;
   const heroM = `<div class="card hero">
       <div class="row between"><span class="lbl">Saldo previsto · ${ymLong(m)}</span>${tip(heroTip, 'on-dark')}</div>
@@ -706,7 +708,7 @@ VIEWS.inicio = () => {
   const fatM = cartoes().map(c => { const fa = faturaDe(c.nome, faturaAberta(c.nome)), fp = faturaDe(c.nome, cur);
       return `<div class="li click" data-act="verFatura" data-forma="${esc(c.nome)}" data-m="${fa.fm}"><div class="ico">💳</div>
         <div class="grow"><div class="t">Fatura ${cartoes().length > 1 ? esc(c.nome) : 'aberta'}</div><div class="tiny faint">vence ${ymShort(fa.fm)} · ${fa.dias > 0 ? `fecha em ${fa.dias}d` : 'fechada'}</div></div>
-        <b class="num">${money(fa.total)}</b>${tip(`Compras ${money(fa.tot('compras') + fa.tot('novasParc'))}<br>Parcelas antigas ${money(fa.tot('parcelas'))}<br>Fixos ${money(fa.tot('fixos'))}${fp.total ? `<br><br>Fatura fechada (paga em ${ymShort(cur)}): ${money(fp.total)}` : ''}`)}</div>`; }).join('');
+        <b class="num">${money(fa.total)}</b>${tip(`Compras ${money(fa.tot('compras') + fa.tot('novasParc'))}<br>Parcelas antigas ${money(fa.tot('parcelas'))}<br>Fixos ${money(fa.tot('fixos'))}${fa.pago ? `<br>Já pago antecipado: −${money(fa.pago)}` : ''}${fp.total ? `<br><br>Fatura fechada (paga em ${ymShort(cur)}): ${money(fp.total)}` : ''}`)}</div>`; }).join('');
   const nAl = ins.filter(a => a.lvl !== 'ok').length;
   const objM = objetivosAtivos().slice(0, 2).map(x => `<a class="li click" href="#/objetivos" style="text-decoration:none;color:inherit"><div class="ico">🎯</div><div class="grow"><div class="t ellipsis">${esc(x.o.nome)}</div><div class="tiny faint">${x.o.tipo === 'mensal' ? `${ymShort(cur)}: ${money(x.noMes)} de ${money(x.o.valor)}` : `${money(x.total)} de ${money(x.o.valor)}`}</div></div><span class="num small">${pct(x.o.tipo === 'mensal' ? (x.o.valor ? x.noMes / x.o.valor : 0) : x.pct)}</span><span class="faint" style="margin-left:6px">›</span></a>`).join('');
   const resumoM = `<div class="card"><div class="list">${fatM}${objM}
@@ -761,6 +763,7 @@ VIEWS.lancamentos = () => {
   else if (f.periodo === 'compra') ls = LIVE.filter(l => (l.data || '').slice(0, 7) === m);
   else if (f.periodo === 'datas') ls = LIVE.filter(l => l.data && (!f.de || l.data >= f.de) && (!f.ate || l.data <= f.ate));
   else ls = LIVE.slice();
+  ls = ls.filter(l => !(l.pagFat && l.valor < 0)); // o abatimento na fatura não aparece no extrato (só a saída da conta)
   if (f.tipo) ls = ls.filter(l => l.tipo === f.tipo);
   if (f.cat) ls = ls.filter(l => catOf(l) === f.cat);
   if (f.forma) ls = ls.filter(l => l.forma === f.forma);
@@ -1001,7 +1004,8 @@ VIEWS.fatura = () => {
     <div class="chips">${meses.map(x => `<button class="chip ${x === fm ? 'on' : ''}" data-act="verFatura" data-forma="${esc(forma)}" data-m="${x}">${ymShort(x)}${x === ab ? ' •' : ''}</button>`).join('')}</div>
     <div class="grid c2">
       <div class="stack">
-        <div class="card hero"><div class="lbl">Fatura ${esc(forma)} · vence em ${ymLong(fm)}</div><div class="big">${money(F.total)}</div>
+        <div class="card hero"><div class="lbl">${F.pago ? 'Falta pagar' : 'Fatura ' + esc(forma)} · vence em ${ymLong(fm)}</div><div class="big">${money(F.total)}</div>
+          ${F.pago ? `<div class="lbl">fatura ${money(F.bruto)} · já pago antecipado ${money(F.pago)}</div>` : ''}
           <div class="lbl">${status}</div>
           <div class="lbl" style="margin-top:4px">${ant ? `${dif >= 0 ? '▲' : '▼'} ${money(Math.abs(dif))} vs. fatura anterior (${money(ant)})` : ''}</div></div>
         <div class="card"><h2>Composição</h2>
@@ -1009,7 +1013,10 @@ VIEWS.fatura = () => {
           ${parte('novasParc', '1ª parcela de compras novas', 'parceladas no período')}
           ${parte('parcelas', 'Parcelas de compras anteriores', 'já estavam comprometidas')}
           ${parte('fixos', 'Fixos e assinaturas', 'recorrentes mensais')}
-          ${F.total ? '' : '<div class="empty">Nada nesta fatura.</div>'}</div>
+          ${F.pago ? `<div class="row between sub-l"><span class="row" style="gap:2px">Pago antecipado${tip('Valor que você já pagou desta fatura antes do vencimento. Saiu da sua conta no dia do pagamento.')}</span><b class="num pos">−${money(F.pago)}</b></div>` : ''}
+          ${F.total || F.pago ? '' : '<div class="empty">Nada nesta fatura.</div>'}
+          ${fm >= curYM() && F.total > 0.005 ? `<button class="btn block" style="margin-top:12px" data-act="antecFatura" data-forma="${esc(forma)}" data-m="${fm}">Pagar antecipado</button>` : ''}
+          ${F.g.pagos.length ? `<div class="list" style="margin-top:8px">${F.g.pagos.slice().sort((a, b) => (b.data || '').localeCompare(a.data || '')).map(l => `<div class="li"><div class="grow"><div class="t">Pagamento ${money(-l.valor)}</div><div class="tiny faint">${dShort(l.data)}/${(l.data || '').slice(2, 4)} · saiu de ${esc(l.origemForma || '')}</div></div><button class="icon-btn" data-act="desfazerAntec" data-g="${l.grupo}" aria-label="Desfazer pagamento">×</button></div>`).join('')}</div>` : ''}</div>
         ${cats.length ? `<div class="card"><h2>Por categoria</h2>${cats.map(([c, v]) => `<div class="catrow"><div class="row"><span>${catEmoji(c)}</span><span class="grow ellipsis">${esc(c)}</span><b class="num small">${money(v)}</b><span class="tiny faint num" style="width:38px;text-align:right">${pct(v / F.total)}</span></div>${barHtml(v / (cats[0][1] || 1), null, true)}</div>`).join('')}</div>` : ''}
       </div>
       <div class="card"><h2>Lançamentos da fatura <span class="tiny muted">${F.ls.length}</span></h2>
@@ -1017,6 +1024,31 @@ VIEWS.fatura = () => {
         ${F.ls.length ? '' : '<div class="empty">Nenhum lançamento.</div>'}</div>
     </div></div>`;
 };
+
+/* ---- pagamento antecipado de fatura ---- */
+function formAntecFatura(forma, fm) {
+  const F = faturaDe(forma, fm), contas = DB.config.formas.filter(f => !f.cartao);
+  openSheet(`${sheetHead('Pagar antecipado · ' + ymShort(fm))}
+  <form id="fAntF" autocomplete="off">
+    <input class="money-in" name="valor" inputmode="decimal" value="${F.total.toFixed(2).replace('.', ',')}" required>
+    <div class="hint center" style="margin-top:4px">falta pagar ${money(F.total)} da fatura ${esc(forma)} de ${ymShort(fm)}</div>
+    <div class="two" style="margin-top:12px"><label class="field"><span>Data do pagamento</span><input class="input" type="date" name="data" value="${todayISO()}"></label>
+      <label class="field"><span>Saiu de</span><select class="input" name="forma">${contas.map(f => `<option ${f.nome === 'Pix' ? 'selected' : ''}>${esc(f.nome)}</option>`).join('')}</select></label></div>
+    <p class="hint">O valor sai da fatura de ${ymShort(fm)} e entra como saída no mês do pagamento.</p>
+    <div class="sheet-actions"><button type="submit" class="btn primary">Registrar pagamento</button></div>
+  </form>`);
+  $('#fAntF').addEventListener('submit', e => {
+    e.preventDefault(); const f = e.target, v = r2(parseNum(f.valor.value)), data = f.data.value || todayISO();
+    if (!v || v <= 0) return toast('Informe o valor.');
+    if (v > F.total + 0.005 && !confirm(`O valor é maior do que falta pagar (${money(F.total)}). Registrar mesmo assim?`)) return;
+    const g = uid(), desc = `Antecipação fatura ${forma} ${ymShort(fm)}`, base = { tipo: 'Despesa', sub: 'Pagamento de fatura', desc, data, obs: null, fixo: false, parcela: null, de: null, grupo: g, antecipado: false, pagFat: forma, fatM: fm };
+    upsertMany('lancamentos', [
+      { ...base, id: uid(), forma: f.forma.value, valor: v, mesPgto: data.slice(0, 7) },          // sai da conta no dia
+      { ...base, id: uid(), forma, origemForma: f.forma.value, valor: -v, mesPgto: fm },        // abate da fatura
+    ]);
+    closeSheet(); render(); toast(`Pago ${money(v)} · fatura de ${ymShort(fm)} agora ${money(F.total - v)}`);
+  });
+}
 
 /* ---- Semanal ---- */
 VIEWS.semanal = () => {
@@ -1482,7 +1514,9 @@ const ACTS = {
   mesHoje: () => { state.mesManual = false; state.mes = mesPadrao(route()); state.semana = null; render(); },
   sync: () => { if (SET.url) return sync(true); if (pendentesEnvio()) return enviarAparelho(); location.hash = '#/ajustes'; },
   enviarAparelho: () => enviarAparelho(),
-  editar: t => { const l = DB.lancamentos.find(x => x.id === t.dataset.id); if (l) formLanc(l); },
+  editar: t => { const l = DB.lancamentos.find(x => x.id === t.dataset.id); if (!l) return; if (l.pagFat) { state.fatForma = l.pagFat; state.fatM = l.fatM; closeSheet(); location.hash = '#/fatura'; render(); return; } formLanc(l); },
+  antecFatura: t => formAntecFatura(t.dataset.forma, t.dataset.m),
+  desfazerAntec: t => { const ls = DB.lancamentos.filter(x => x.grupo === t.dataset.g && x.pagFat && !x.deleted); if (!ls.length || !confirm(`Desfazer o pagamento antecipado de ${money(Math.abs(ls[0].valor))}?`)) return; removeMany('lancamentos', ls.map(x => x.id)); render(); toast('Pagamento desfeito'); },
   tipoL: t => { const f = $('#fLanc'); f.tipo.value = t.dataset.t; $$('[data-act="tipoL"]', f).forEach(b => b.className = b === t ? 'on ' + (t.dataset.t === 'Despesa' ? 'desp' : 'rec') : ''); fillSubs(f, t.dataset.t); if (t.dataset.t === 'Receita' && FORMAMAP.has('Transferência')) setChip(f, 'formaChips', 'forma', 'Transferência'); infoLanc(f); },
   subL: t => { const f = $('#fLanc'); setChip(f, 'subChips', 'sub', t.dataset.v); infoLanc(f); },
   formaL: t => { const f = $('#fLanc'); setChip(f, 'formaChips', 'forma', t.dataset.v); infoLanc(f); },
