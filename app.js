@@ -7,6 +7,7 @@
 /* ---------------- utilitários ---------------- */
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const APP_VERSAO = 'v19'; // acompanhe o CACHE do sw.js
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const BRL = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' });
 const money = v => BRL.format(Math.round((v || 0) * 100) / 100);
@@ -1350,6 +1351,7 @@ VIEWS.ajustes = () => { const pend = pendentesEnvio(); return `<div class="grid 
   <div class="card"><h2>Mês ao abrir</h2>
     <label class="check"><input type="checkbox" data-act="abrirProx" ${SET.abrirProx !== false ? 'checked' : ''}> Início e Projeção abrem no mês seguinte</label>
     <p class="tiny muted">Compras no cartão de hoje são pagas na fatura do mês que vem; por isso o saldo que importa é o do mês seguinte. Controle, Extrato e Contas sempre abrem no mês atual. Toque no nome do mês, no topo, para voltar ao padrão.</p></div>
+  <div class="card"><h2>Versão do app</h2><div class="row between"><span>${APP_VERSAO}</span><button class="btn sm" data-act="forcarAtualizacao">Buscar atualização</button></div><p class="tiny muted">O app se atualiza sozinho ao abrir com internet. Use o botão se achar que não pegou a versão nova.</p></div>
   <div class="card"><h2>Aparência</h2><div class="seg" style="max-width:320px">${['auto', 'light', 'dark'].map(t => `<button class="${(SET.theme || 'auto') === t ? 'on' : ''}" data-act="tema" data-t="${t}">${{ auto: 'Automático', light: 'Claro', dark: 'Escuro' }[t]}</button>`).join('')}</div></div>
   <div class="card"><h2>Zona de perigo</h2><button class="btn danger" data-act="limpar">Apagar dados deste aparelho</button><p class="tiny muted">Envie para o outro aparelho ou baixe um backup antes.</p></div>
 </div>`; };
@@ -1560,6 +1562,11 @@ const ACTS = {
   saldoIni: () => { const m = state.mes, atual = (DB.config.saldosIniciais || {})[m] || 0; const v = prompt(`Saldo na conta corrente no dia 1 de ${ymLong(m)}:`, String(atual).replace('.', ',')); if (v == null) return; DB.config.saldosIniciais = { ...(DB.config.saldosIniciais || {}), [m]: r2(parseNum(v)) }; saveConfig(); render(); },
   vencFat: t => { const f = DB.config.formas.find(x => x.nome === t.dataset.forma); const v = prompt(`Dia de vencimento da fatura do ${f.nome}:`, vencFatura(f.nome)); const d = parseInt(v); if (!d || d < 1 || d > 31) return; f.vencimento = d; saveConfig(); render(); },
   ondeFora: t => { state.ondeFora = !!t.dataset.v; render(); },
+  forcarAtualizacao: async () => {
+    toast('Buscando atualização…');
+    try { const regs = await navigator.serviceWorker?.getRegistrations?.() || []; for (const r of regs) await r.update(); const ks = await caches.keys(); await Promise.all(ks.map(k => caches.delete(k))); } catch { }
+    location.reload();
+  },
   ctrlModo: t => { state.ctrl = t.dataset.m; render(); },
   verFatura: t => { state.fatForma = t.dataset.forma; state.fatM = t.dataset.m || null; if (route() !== 'fatura') location.hash = '#/fatura'; else render(); },
   irMes: t => { state.mes = t.dataset.m; state.mesManual = true; render(); window.scrollTo(0, 0); },
@@ -1691,6 +1698,19 @@ setInterval(() => { if (document.visibilityState === 'visible' && SET.dirty) syn
 /* ---------------- início ---------------- */
 applyTheme(); reindex(); buildNav(); render(); sync(false);
 if (location.hash.includes('novo=1')) { history.replaceState(null, '', '#/inicio'); formLanc(null); }
-if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => { });
+/* atualização: procura versão nova ao abrir/voltar ao app e recarrega sozinho quando ela é instalada */
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  const tinhaControle = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(reg => {
+    const checar = () => reg.update().catch(() => { });
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checar(); });
+    setInterval(checar, 30 * 60000);
+  }).catch(() => { });
+  let recarregou = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!tinhaControle || recarregou || !$('#sheet').hidden) return; // não interrompe um formulário aberto
+    recarregou = true; location.reload();
+  });
+}
 // exposto para testes/console
 window.FIN = { summary, entriesFor, weeklyData, insights, sugestoes, parcelGroups, contasDoMes, mergeDB, sync, get DB() { return DB; }, get SET() { return SET; } };
